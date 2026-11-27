@@ -1,0 +1,17 @@
+[Unit]
+Description=Enable the dedicated Sunshine 4K DRM connector
+After=systemd-udev-trigger.service
+Before=display-manager.service getty@tty1.service
+RequiresMountsFor=/sys/kernel/debug
+
+[Service]
+Type=oneshot
+ExecStartPre=/usr/bin/modprobe amdgpu
+ExecStartPre=/usr/bin/udevadm settle --timeout=20
+ExecStart=/usr/bin/sunshine-gamescope-session display-enable
+RemainAfterExit=yes
+TimeoutStartSec=40
+# No ExecStop: disabling a connector while Xorg uses it is unsafe.
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,8 @@
+physical_output = "HDMI-A-0"
+virtual_output = "DisplayPort-0"
+width = 3840
+height = 2160
+refresh = 60
+gap = 64
+workspace = "TV: streaming"
+steam_command = ["/usr/bin/steam"]

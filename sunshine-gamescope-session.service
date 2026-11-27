@@ -1,0 +1,15 @@
+[Unit]
+Description=Dedicated Steam gamescope session for Sunshine
+After=graphical-session.target pipewire.service pipewire-pulse.service wireplumber.service
+PartOf=graphical-session.target
+
+[Service]
+Type=notify
+NotifyAccess=main
+ExecStart=/usr/bin/sunshine-gamescope-session _serve
+TimeoutStartSec=165
+TimeoutStopSec=30
+KillMode=process
+SendSIGKILL=no
+Restart=no
+UMask=0077

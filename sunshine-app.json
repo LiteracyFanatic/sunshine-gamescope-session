@@ -1,0 +1,9 @@
+{
+  "name": "Steam Big Picture",
+  "image-path": "steam.png",
+  "prep-cmd": [{"do": "/usr/bin/sunshine-gamescope-session start", "undo": "/usr/bin/sunshine-gamescope-session release"}],
+  "exclude-global-prep-cmd": false,
+  "auto-detach": true,
+  "wait-all": true,
+  "exit-timeout": 5
+}

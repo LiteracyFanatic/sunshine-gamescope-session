@@ -1,0 +1,513 @@
+#!/usr/bin/python
+"""Supervise a controller-only Steam session on a dedicated X11 display.
+
+Audio routing belongs to PipeWire configuration. Root display operations read
+only /etc configuration and never read or execute user configuration.
+"""
+import argparse
+import ctypes as C
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import signal
+import socket
+import subprocess
+import sys
+import time
+import tomllib
+
+NAME = 'sunshine-gamescope-session'
+UNIT = NAME + '.service'
+EXE = '/usr/bin/' + NAME
+DATA = Path('/usr/share') / NAME
+EDID_HASH = 'a621888c99323fbd4d742a109d8f29b60e564d6ee28b53eefe5a02743b4bb996'
+SINK = 'sunshine-games'
+MARKER = 'SUNSHINE_GAMESCOPE_SESSION'
+
+
+def log(message):
+    print(message, flush=True)
+
+
+def run(*args, timeout=15, env=None):
+    return subprocess.check_output(args, text=True, timeout=timeout, env=env).strip()
+
+
+def atomic_json(path, value):
+    tmp = path.with_suffix('.tmp')
+    tmp.write_text(json.dumps(value))
+    tmp.chmod(0o600)
+    tmp.replace(path)
+
+
+def runtime():
+    directory = Path(os.environ.get('XDG_RUNTIME_DIR', f'/run/user/{os.getuid()}')) / NAME
+    directory.mkdir(mode=0o700, exist_ok=True)
+    if directory.is_symlink() or directory.stat().st_uid != os.getuid():
+        raise RuntimeError('Unsafe runtime directory')
+    directory.chmod(0o700)
+    return directory
+
+
+def config():
+    home = Path.home()
+    cfg = dict(physical_output='HDMI-A-0', virtual_output='DisplayPort-0',
+               width=3840, height=2160, refresh=60, gap=64,
+               workspace='TV: streaming', steam_home=str(home),
+               steam_root=str(home / '.local/share/Steam'), steam_command=['/usr/bin/steam'])
+    path = Path(os.environ.get('XDG_CONFIG_HOME', home / '.config')) / NAME / 'config.toml'
+    if path.exists():
+        cfg.update(tomllib.loads(path.read_text()))
+    for key in ('width', 'height', 'refresh'):
+        if type(cfg[key]) is not int or cfg[key] <= 0:
+            raise RuntimeError(f'Invalid {key}')
+    if type(cfg['gap']) is not int or cfg['gap'] < 64:
+        raise RuntimeError('gap must be at least 64 pixels')
+    if cfg['physical_output'] == cfg['virtual_output']:
+        raise RuntimeError('Physical and virtual outputs must differ')
+    if not isinstance(cfg['steam_command'], list) or not cfg['steam_command'] or not all(isinstance(x, str) for x in cfg['steam_command']):
+        raise RuntimeError('steam_command must be an argument array')
+    return cfg
+
+
+def identity(pid):
+    try:
+        return Path('/proc', str(pid), 'stat').read_text().rsplit(')', 1)[1].split()[19]
+    except (FileNotFoundError, ProcessLookupError):
+        return None
+
+
+def processes():
+    for path in Path('/proc').glob('[0-9]*'):
+        try:
+            if path.stat().st_uid != os.getuid():
+                continue
+            env = dict(x.split(b'=', 1) for x in (path / 'environ').read_bytes().split(b'\0') if b'=' in x)
+            yield int(path.name), (path / 'comm').read_text().strip(), env
+        except (OSError, ProcessLookupError):
+            pass
+
+
+def steam_pids():
+    return {pid: identity(pid) for pid, name, _ in processes() if name == 'steam'}
+
+
+def games(nested_only=False):
+    found = set()
+    for _, _, env in processes():
+        if nested_only and env.get(MARKER.encode()) != b'1':
+            continue
+        app = env.get(b'SteamAppId', env.get(b'STEAM_COMPAT_APP_ID', b'0'))
+        if app not in (b'', b'0'):
+            found.add(app.decode(errors='replace'))
+    return sorted(found)
+
+
+def no_games():
+    active = games()
+    if active:
+        raise RuntimeError('Exit existing Steam games before handoff: ' + ', '.join(active))
+
+
+def stop_steam(cfg):
+    no_games()
+    previous = steam_pids()
+    if not previous:
+        return
+    helper = Path(cfg['steam_root']) / 'ubuntu12_32/steam-runtime/amd64/usr/bin/steam-runtime-steam-remote'
+    if not helper.is_file():
+        raise RuntimeError('Steam IPC shutdown helper is missing; refusing to launch a competing client')
+    env = os.environ.copy()
+    env['HOME'] = cfg['steam_home']
+    deadline = time.monotonic() + 90
+    while any(stamp and identity(pid) == stamp for pid, stamp in previous.items()):
+        no_games()
+        if time.monotonic() > deadline:
+            raise RuntimeError('Steam did not exit gracefully; no processes were force-killed')
+        subprocess.run([str(helper), '-shutdown'], env=env, timeout=5,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        time.sleep(1)
+
+
+def ipc(command):
+    reply = json.loads(run('i3-msg', command))
+    if not all(x.get('success') for x in reply):
+        raise RuntimeError('i3 rejected command: ' + str(reply))
+
+
+def physical_rect(cfg):
+    outputs = json.loads(run('i3-msg', '-t', 'get_outputs'))
+    return next(o['rect'] for o in outputs if o['name'] == cfg['physical_output'] and o['active'])
+
+
+def focus_pc(cfg, preferred=None):
+    workspaces = json.loads(run('i3-msg', '-t', 'get_workspaces'))
+    physical = [w for w in workspaces if w['output'] == cfg['physical_output']]
+    target = next((w for w in physical if w['focused']), None)
+    target = target or next((w for w in physical if w['name'] == preferred), None)
+    target = target or next((w for w in physical if w['visible']), None)
+    if target:
+        ipc('workspace --no-auto-back-and-forth ' + json.dumps(target['name']))
+
+
+def prepare(cfg, primary=False):
+    before = run('xrandr', '--listmonitors')
+    query = run('xrandr', '--query')
+    for output in (cfg['physical_output'], cfg['virtual_output']):
+        if not any(l.startswith(output + ' connected') for l in query.splitlines()):
+            raise RuntimeError('Required output unavailable: ' + output)
+    args = ['xrandr', '--output', cfg['virtual_output'], '--mode', f"{cfg['width']}x{cfg['height']}",
+            '--rate', str(cfg['refresh']), '--pos', '0x0']
+    if primary:
+        args.append('--primary')
+    args += ['--output', cfg['physical_output'], '--pos', f"{cfg['width'] + cfg['gap']}x0"]
+    run(*args)
+    if before != run('xrandr', '--listmonitors') and Path('/usr/bin/nitrogen').exists():
+        try:
+            run('/usr/bin/nitrogen', '--restore', timeout=10)
+        except (subprocess.SubprocessError, OSError) as error:
+            log('Wallpaper refresh failed: ' + str(error))
+
+
+class PointerGuard:
+    """XFixes barriers, with a fallback for explicit application warps."""
+    def __init__(self):
+        self.x = x = C.CDLL('libX11.so.6')
+        self.fix = fix = C.CDLL('libXfixes.so.3')
+        x.XOpenDisplay.restype = C.c_void_p
+        x.XDefaultRootWindow.argtypes = [C.c_void_p]
+        x.XDefaultRootWindow.restype = C.c_ulong
+        x.XQueryPointer.argtypes = [C.c_void_p, C.c_ulong, C.POINTER(C.c_ulong), C.POINTER(C.c_ulong), C.POINTER(C.c_int), C.POINTER(C.c_int), C.POINTER(C.c_int), C.POINTER(C.c_int), C.POINTER(C.c_uint)]
+        x.XWarpPointer.argtypes = [C.c_void_p, C.c_ulong, C.c_ulong, C.c_int, C.c_int, C.c_uint, C.c_uint, C.c_int, C.c_int]
+        x.XFlush.argtypes = [C.c_void_p]
+        x.XCloseDisplay.argtypes = [C.c_void_p]
+        fix.XFixesQueryVersion.argtypes = [C.c_void_p, C.POINTER(C.c_int), C.POINTER(C.c_int)]
+        fix.XFixesCreatePointerBarrier.argtypes = [C.c_void_p, C.c_ulong, C.c_int, C.c_int, C.c_int, C.c_int, C.c_int, C.c_int, C.POINTER(C.c_int)]
+        fix.XFixesCreatePointerBarrier.restype = C.c_ulong
+        fix.XFixesDestroyPointerBarrier.argtypes = [C.c_void_p, C.c_ulong]
+        self.d = x.XOpenDisplay(None)
+        if not self.d:
+            raise RuntimeError('Cannot open X11 display')
+        major, minor = C.c_int(5), C.c_int(0)
+        if not fix.XFixesQueryVersion(self.d, C.byref(major), C.byref(minor)) or major.value < 5:
+            self.close()
+            raise RuntimeError('XFixes 5 pointer barriers required')
+        self.root = x.XDefaultRootWindow(self.d)
+        self.rect = None
+        self.barriers = []
+
+    def update(self, rect):
+        if self.rect == rect:
+            return
+        if rect['width'] < 2 or rect['height'] < 2:
+            raise RuntimeError('Physical display is unavailable')
+        for barrier in self.barriers:
+            self.fix.XFixesDestroyPointerBarrier(self.d, barrier)
+        self.rect = dict(rect)
+        l, t = rect['x'], rect['y']
+        r, b = l + rect['width'] - 1, t + rect['height'] - 1
+        self.barriers = [self.fix.XFixesCreatePointerBarrier(self.d, self.root, *edge, 0, 0, None)
+                         for edge in ((l,t,r,t), (r,t,r,b), (l,b,r,b), (l,t,l,b))]
+        self.x.XFlush(self.d)
+        log('Pointer boundary: ' + str(rect))
+
+    def tick(self):
+        r, child = C.c_ulong(), C.c_ulong()
+        px, py, wx, wy, mask = C.c_int(), C.c_int(), C.c_int(), C.c_int(), C.c_uint()
+        self.x.XQueryPointer(self.d, self.root, C.byref(r), C.byref(child), C.byref(px), C.byref(py), C.byref(wx), C.byref(wy), C.byref(mask))
+        q = self.rect
+        if not (q['x'] <= px.value < q['x']+q['width'] and q['y'] <= py.value < q['y']+q['height']):
+            self.x.XWarpPointer(self.d, 0, self.root, 0, 0, 0, 0, q['x']+q['width']//2, q['y']+q['height']//2)
+            self.x.XFlush(self.d)
+
+    def close(self):
+        if self.d:
+            self.x.XCloseDisplay(self.d)
+            self.d = None
+
+
+def notify(message):
+    address = os.environ.get('NOTIFY_SOCKET')
+    if address:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as s:
+            s.connect('\0' + address[1:] if address.startswith('@') else address)
+            s.sendall(message.encode())
+
+
+def controller_available():
+    for event in Path('/sys/class/input').glob('event*'):
+        try:
+            name = (event / 'device/name').read_text().lower()
+            if 'sunshine' in name and 'controller' in name and os.access(Path('/dev/input') / event.name, os.R_OK):
+                return True
+        except OSError:
+            pass
+    return False
+
+
+def steam_child(cfg):
+    directory = runtime()
+    (directory / 'display-ready').touch(mode=0o600)
+    log('Display ready. Press a TV controller button to start Steam.')
+    while not controller_available():
+        time.sleep(0.2)
+    env = os.environ.copy()
+    env['HOME'] = cfg['steam_home']
+    # Never let a child accidentally send systemd readiness notifications.
+    env.pop('NOTIFY_SOCKET', None)
+    log('Controller detected; starting Steam Big Picture')
+    os.execvpe(cfg['steam_command'][0], cfg['steam_command'] + ['-gamepadui'], env)
+
+
+def restore_desktop_steam(cfg):
+    # A separate transient service avoids inheriting the streaming unit's cgroup.
+    args = ['systemd-run', '--user', '--collect', '--quiet', '--unit=' + NAME + '-desktop',
+            '--property=Type=exec', '--setenv=HOME=' + cfg['steam_home']]
+    for key in ('DISPLAY', 'XAUTHORITY'):
+        if key in os.environ:
+            args.append('--setenv=' + key + '=' + os.environ[key])
+    args += ['--', '/usr/bin/env', '-u', MARKER, '-u', 'PULSE_SINK', '-u', 'PULSE_PROP', '-u', 'PIPEWIRE_PROPS',
+             '-u', 'SDL_VIDEODRIVER', '-u', 'SDL_MOUSE_AUTO_CAPTURE', '-u', 'SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS']
+    run(*(args + cfg['steam_command'] + ['-silent']))
+
+
+def serve(cfg):
+    directory = runtime()
+    lock = (directory / 'lock').open('w')
+    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    state_path = directory / 'state.json'
+    if state_path.exists():
+        old = json.loads(state_path.read_text())
+        if old.get('gamescope_identity') and identity(old.get('gamescope')) == old['gamescope_identity']:
+            raise RuntimeError('A previous gamescope session survives; leave it running and recover manually')
+    no_games()
+    ws = json.loads(run('i3-msg', '-t', 'get_workspaces'))
+    query = run('xrandr', '--query')
+    data = {'worker': os.getpid(), 'identity': identity(os.getpid()), 'ready': False,
+            'was_open': bool(steam_pids()), 'release_requested': False,
+            'focused': next(w['name'] for w in ws if w['focused']),
+            'primary': next((l.split()[0] for l in query.splitlines() if ' connected primary ' in l), cfg['physical_output'])}
+    nested = guard = None
+    address = directory / 'control.sock'
+    address.unlink(missing_ok=True)
+    server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    server.bind(str(address)); address.chmod(0o600); server.listen(4); server.settimeout(0.2)
+    def request_stop(*_):
+        data['release_requested'] = True
+    signal.signal(signal.SIGTERM, request_stop)
+    signal.signal(signal.SIGINT, request_stop)
+    atomic_json(state_path, data)
+    try:
+        stop_steam(cfg)
+        prepare(cfg, primary=True)
+        guard = PointerGuard(); guard.update(physical_rect(cfg)); guard.tick()
+        env = os.environ.copy()
+        env.update(SDL_VIDEODRIVER='x11', SDL_MOUSE_AUTO_CAPTURE='0', SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS='1',
+                   PULSE_SINK=SINK, PULSE_PROP='sunshine.session=tv',
+                   PIPEWIRE_PROPS='{ sunshine.session = tv target.object = "' + SINK + '" node.dont-move = true node.dont-fallback = true node.latency = 512/48000 }')
+        env[MARKER] = '1'
+        ready = directory / 'display-ready'; ready.unlink(missing_ok=True)
+        nested = subprocess.Popen(['/usr/bin/gamescope', '--backend', 'sdl', '-e',
+                   '-w', str(cfg['width']), '-h', str(cfg['height']), '-W', str(cfg['width']), '-H', str(cfg['height']),
+                   '-r', str(cfg['refresh']), '-o', str(cfg['refresh']), '-b', '-C', '1', '--', EXE, '_steam'], env=env)
+        data.update(gamescope=nested.pid, gamescope_identity=identity(nested.pid))
+        atomic_json(state_path, data)
+        deadline = time.monotonic() + 60
+        while not ready.exists():
+            guard.tick()
+            if nested.poll() is not None or time.monotonic() > deadline:
+                raise RuntimeError('Gamescope failed to initialize its nested display')
+            time.sleep(0.2)
+        focus_pc(cfg, data['focused'])
+        data['ready'] = True; atomic_json(state_path, data)
+        notify('READY=1\nSTATUS=TV display ready; waiting for controller or running Steam')
+        next_check = 0
+        while nested.poll() is None:
+            guard.tick()
+            try:
+                connection, _ = server.accept()
+            except socket.timeout:
+                connection = None
+            if connection:
+                with connection:
+                    connection.settimeout(2)
+                    command = connection.recv(128).decode().strip()
+                    if command == 'start':
+                        data['release_requested'] = False
+                        focus_pc(cfg)
+                    elif command == 'release':
+                        data['release_requested'] = True
+                    elif command != 'status':
+                        connection.sendall(b'{"error":"unknown command"}\n'); continue
+                    atomic_json(state_path, data)
+                    connection.sendall((json.dumps(data) + '\n').encode())
+            if time.monotonic() >= next_check:
+                guard.update(physical_rect(cfg))
+                next_check = time.monotonic() + 1
+                if data['release_requested'] and not games():
+                    try:
+                        stop_steam(cfg)
+                    except (RuntimeError, OSError, subprocess.SubprocessError) as error:
+                        data['warning'] = str(error)
+                        data['release_requested'] = False
+                        atomic_json(state_path, data)
+                        log('Release deferred: ' + str(error))
+                        continue
+                    # Only terminate empty gamescope, never a running game/client.
+                    if not steam_pids() and not games():
+                        nested.terminate()
+                        nested.wait(timeout=15)
+        log('Nested session ended')
+    except Exception as error:
+        data['error'] = str(error); atomic_json(state_path, data)
+        log(str(error))
+        # If a game survives an unexpected failure, do not kill it. Preserve
+        # the guard until Steam exits; status exposes the saved error for recovery.
+        if nested and nested.poll() is None:
+            if not steam_pids() and not games():
+                nested.terminate(); nested.wait(timeout=15)
+            else:
+                log('Steam survives; preserving process and input boundary until it exits')
+                while nested.poll() is None:
+                    guard.tick()
+                    time.sleep(0.2)
+        raise
+    finally:
+        lock.close()
+        if guard:
+            guard.close()
+        server.close(); address.unlink(missing_ok=True)
+        if nested is None or nested.poll() is not None:
+            try:
+                run('xrandr', '--output', data['primary'], '--primary')
+                focus_pc(cfg)
+                if data['was_open'] and not steam_pids() and not games():
+                    restore_desktop_steam(cfg)
+            finally:
+                (directory / 'display-ready').unlink(missing_ok=True)
+                if 'error' not in data:
+                    state_path.unlink(missing_ok=True)
+
+
+def control(command):
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+        s.settimeout(5); s.connect(str(runtime() / 'control.sock'))
+        s.sendall((command + '\n').encode())
+        reply = json.loads(s.recv(65536))
+    if reply.get('error'):
+        raise RuntimeError(reply['error'])
+    return reply
+
+
+def validate_edid(data):
+    if len(data) != 256 or data[:8] != bytes.fromhex('00ffffffffffff00'):
+        raise RuntimeError('Invalid EDID header/length')
+    if any(sum(data[n:n+128]) % 256 for n in range(0, len(data), 128)):
+        raise RuntimeError('Invalid EDID checksum')
+    if hashlib.sha256(data).hexdigest() != EDID_HASH:
+        raise RuntimeError('Unexpected packaged EDID')
+
+
+def display(action):
+    if os.geteuid() != 0:
+        raise RuntimeError('Display enable/disable requires root')
+    # Deliberately ignore HOME, XDG_CONFIG_HOME and all user configuration.
+    cfg_path = Path('/etc') / (NAME + '.toml')
+    if cfg_path.is_symlink() or cfg_path.stat().st_uid != 0 or cfg_path.stat().st_mode & 0o022:
+        raise RuntimeError('Root configuration must be root-owned and not writable by other users')
+    cfg = tomllib.loads(cfg_path.read_text())
+    pci, connector = cfg['pci'], cfg['connector']
+    if not re.fullmatch(r'[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]', pci) or not re.fullmatch(r'DP-[1-9][0-9]*', connector):
+        raise RuntimeError('Invalid GPU/connector configuration')
+    data = (DATA / 'sunshine-4k60.bin').read_bytes(); validate_edid(data)
+    directory = Path('/run') / NAME
+    directory.mkdir(mode=0o700, exist_ok=True)
+    if directory.is_symlink() or directory.stat().st_uid != 0:
+        raise RuntimeError('Unsafe root state directory')
+    with (directory / 'display.lock').open('w') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        state_path = directory / 'display.json'
+        sys_path = next((p for p in Path('/sys/class/drm').glob('card*-' + connector)
+                         if (p.parent / p.name.split('-')[0] / 'device').resolve().name == pci), None)
+        if sys_path is None:
+            raise RuntimeError('Configured connector not found')
+        debug = None
+        for p in Path('/sys/kernel/debug/dri').glob('*/' + connector):
+            if not (p / 'edid_override').exists() or not (p / 'force').exists():
+                continue
+            if p.parent.name == pci or ((p.parent / 'name').is_file() and pci in (p.parent / 'name').read_text()):
+                debug = p; break
+        if debug is None:
+            raise RuntimeError('DRM debugfs controls unavailable')
+        expected = {'pci': pci, 'connector': connector, 'edid_sha256': EDID_HASH}
+        owned = state_path.exists() and not state_path.is_symlink() and state_path.stat().st_uid == 0 and json.loads(state_path.read_text()) == expected
+        current = (debug / 'edid_override').read_bytes()
+        if action == 'enable' and owned and current == data and (sys_path / 'status').read_text().strip() == 'connected':
+            log('Owned virtual display already enabled'); return
+        def undo():
+            (debug / 'edid_override').write_text('reset')
+            (sys_path / 'status').write_text('detect\n')
+            run('/usr/bin/udevadm', 'trigger', '--action=change', str(sys_path))
+            state_path.unlink(missing_ok=True)
+        if action == 'disable':
+            if not owned or current != data:
+                raise RuntimeError('Refusing to reset an unowned or changed display override')
+            undo(); return
+        if state_path.exists() or current or (debug / 'force').read_text().strip() != 'unspecified' or (sys_path / 'status').read_text().strip() != 'disconnected':
+            raise RuntimeError('Connector already connected or overridden; refusing to change it')
+        atomic_json(state_path, expected)
+        try:
+            (debug / 'edid_override').write_bytes(data)
+            (sys_path / 'status').write_text('detect\n')
+            (sys_path / 'status').write_text('on\n')
+            run('/usr/bin/udevadm', 'trigger', '--action=change', str(sys_path))
+            run('/usr/bin/udevadm', 'settle', '--timeout=5')
+            if (sys_path / 'status').read_text().strip() != 'connected' or '3840x2160' not in (sys_path / 'modes').read_text().splitlines():
+                raise RuntimeError('Driver did not expose the expected 4K mode')
+        except Exception:
+            undo(); raise
+        log('Enabled packaged virtual 4K display')
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('command', choices=['prepare','start','release','status','display-enable','display-disable','_serve','_steam'])
+    args = parser.parse_args()
+    if args.command.startswith('display-'):
+        return display(args.command.split('-', 1)[1])
+    if os.geteuid() == 0:
+        raise RuntimeError('Session commands must run as the desktop user')
+    cfg = config()
+    if args.command == 'prepare':
+        prepare(cfg)
+    elif args.command == '_serve':
+        serve(cfg)
+    elif args.command == '_steam':
+        steam_child(cfg)
+    elif args.command == 'start':
+        if subprocess.run(['systemctl', '--user', 'is-active', '--quiet', UNIT]).returncode == 0:
+            control('start'); return
+        no_games()
+        run('systemctl', '--user', 'import-environment', 'DISPLAY', 'XAUTHORITY')
+        run('systemctl', '--user', 'start', UNIT, timeout=170)
+        control('start')
+    elif args.command == 'release':
+        if (runtime() / 'control.sock').exists():
+            control('release')
+    else:
+        try:
+            data = control('status')
+        except (OSError, ValueError):
+            path = runtime() / 'state.json'
+            data = json.loads(path.read_text()) if path.exists() else {'active': False}
+        data['games'] = games(); log(json.dumps(data, indent=2))
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except (RuntimeError, OSError, ValueError, subprocess.SubprocessError, StopIteration) as error:
+        print(f'{NAME}: {error}', file=sys.stderr)
+        sys.exit(1)
