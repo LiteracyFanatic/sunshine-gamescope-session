@@ -1,8 +1,8 @@
 pkgbase = sunshine-gamescope-session
 	pkgdesc = Controller-only Steam gamescope sessions alongside an independent i3 desktop
 	pkgver = 0.1.0
-	pkgrel = 2
-	url = https://github.com/ValveSoftware/gamescope
+	pkgrel = 3
+	url = https://github.com/LiteracyFanatic/sunshine-gamescope-session
 	arch = any
 	license = MIT
 	depends = python

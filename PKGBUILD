@@ -1,9 +1,9 @@
 # Maintainer: Jordan Cannon <LiteracyFanatic@gmail.com>
 pkgname=sunshine-gamescope-session
 pkgver=0.1.0
-pkgrel=2
+pkgrel=3
 pkgdesc='Controller-only Steam gamescope sessions alongside an independent i3 desktop'
-url='https://github.com/ValveSoftware/gamescope'
+url='https://github.com/LiteracyFanatic/sunshine-gamescope-session'
 arch=('any')
 license=('MIT')
 depends=('python' 'gamescope' 'sunshine' 'steam' 'i3-wm' 'xorg-xrandr' 'libx11' 'libxfixes' 'pipewire' 'pipewire-pulse' 'wireplumber' 'systemd' 'kmod')
